@@ -10,6 +10,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, BufferedInputFile
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 import qrcode
 from qrcode.constants import ERROR_CORRECT_M
 from aiohttp import web
@@ -18,7 +19,8 @@ from aiohttp import web
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
-PORT = os.getenv("PORT")  # Render.com va boshqa hostinglar uchun port
+PORT = os.getenv("PORT")
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
 # Logging sozlash
 logging.basicConfig(
@@ -88,13 +90,11 @@ async def generate_qr_handler(message: Message, bot: Bot) -> None:
 
     try:
         qr_bytes = generate_qr_image(user_text)
-        
         preview_text = user_text if len(user_text) <= 100 else user_text[:97] + "..."
         caption = (
             f"✅ <b>QR-kodingiz tayyor!</b>\n\n"
             f"🔗 <b>Ma'lumot:</b> <code>{html.escape(preview_text)}</code>"
         )
-        
         photo = BufferedInputFile(qr_bytes.getvalue(), filename="qrcode.png")
         await message.reply_photo(photo=photo, caption=caption, parse_mode=ParseMode.HTML)
     except Exception as e:
@@ -102,48 +102,73 @@ async def generate_qr_handler(message: Message, bot: Bot) -> None:
         await message.reply("Kechirasiz, QR kod yaratishda xatolik yuz berdi. Qaytadan urinib ko'ring.")
 
 
-async def handle_ping(request: web.Request) -> web.Response:
-    """Render bepul servisi uchun health check endpoint."""
-    return web.Response(text="Bot is running!")
+async def on_startup(bot: Bot) -> None:
+    if RENDER_EXTERNAL_URL:
+        webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
+        logger.info(f"Webhook sozlanmoqda: {webhook_url}")
+        await bot.set_webhook(webhook_url, drop_pending_updates=True)
 
 
-async def start_web_server(port: int) -> web.AppRunner:
-    """Render.com talab qiladigan web portni tinglash."""
-    app = web.Application()
-    app.router.add_get("/", handle_ping)
-    app.router.add_get("/health", handle_ping)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    logger.info(f"Web server {port}-portda ishga tushdi (Render uchun).")
-    return runner
+async def on_shutdown(bot: Bot) -> None:
+    logger.info("Bot to'xtatildi, webhook o'chirilmoqda...")
+    await bot.delete_webhook()
 
 
-async def main() -> None:
+def main() -> None:
     if not TOKEN:
         logger.error("XATOLIK: .env faylida BOT_TOKEN ko'rsatilmagan!")
-        print("\n[!] DIQQAT: Botni ishga tushirish uchun .env fayliga Telegram bot tokeningizni yozing.\n")
         return
 
-    runner = None
-    if PORT:
-        try:
-            runner = await start_web_server(int(PORT))
-        except Exception as e:
-            logger.warning(f"Web serverni ishga tushirib bo'lmadi: {e}")
-
     bot = Bot(token=TOKEN)
-    logger.info("Bot ishga tushdi va xabarlarni kutmoqda...")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        if runner:
-            await runner.cleanup()
+
+    # Agar Render yoki server porti mavjud bo'lsa - Webhook rejimida ishlaydi
+    if PORT:
+        port = int(PORT)
+        app = web.Application()
+        
+        # Health check endpoint
+        async def ping_handler(request: web.Request):
+            return web.Response(text="QR Code Bot is Active!")
+        
+        app.router.add_get("/", ping_handler)
+        app.router.add_get("/health", ping_handler)
+
+        if RENDER_EXTERNAL_URL:
+            # Webhook rejimi
+            dp.startup.register(on_startup)
+            dp.shutdown.register(on_shutdown)
+            webhook_requests_handler = SimpleRequestHandler(
+                dispatcher=dp,
+                bot=bot
+            )
+            webhook_requests_handler.register(app, path="/webhook")
+            setup_application(app, dp, bot=bot)
+            logger.info(f"Render Webhook rejimi ishga tushmoqda ({port}-port)...")
+            web.run_app(app, host="0.0.0.0", port=port)
+        else:
+            # Agar RENDER_EXTERNAL_URL bo'lmasa, polling bilan birga web portni ochamiz
+            async def run_both():
+                runner = web.AppRunner(app)
+                await runner.setup()
+                site = web.TCPSite(runner, "0.0.0.0", port)
+                await site.start()
+                await bot.delete_webhook(drop_pending_updates=True)
+                logger.info("Polling rejimi boshlanmoqda...")
+                await dp.start_polling(bot)
+
+            asyncio.run(run_both())
+    else:
+        # Lokal kompyuterda oddiy Polling rejimi
+        async def run_local():
+            await bot.delete_webhook(drop_pending_updates=True)
+            logger.info("Lokal Polling rejimi boshlanmoqda...")
+            await dp.start_polling(bot)
+
+        asyncio.run(run_local())
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        main()
     except (KeyboardInterrupt, SystemExit):
         logger.info("Bot to'xtatildi.")
