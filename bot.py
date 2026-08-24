@@ -12,11 +12,13 @@ from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, BufferedInputFile
 import qrcode
 from qrcode.constants import ERROR_CORRECT_M
+from aiohttp import web
 
 # .env faylini yuklash
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
+PORT = os.getenv("PORT")  # Render.com va boshqa hostinglar uchun port
 
 # Logging sozlash
 logging.basicConfig(
@@ -32,7 +34,7 @@ dp = Dispatcher()
 def generate_qr_image(text: str) -> io.BytesIO:
     """Matn yoki havola asosida QR kod rasmini BytesIO ko'rinishida yaratadi."""
     qr = qrcode.QRCode(
-        version=None,  # Avtomatik o'lcham tanlash
+        version=None,
         error_correction=ERROR_CORRECT_M,
         box_size=10,
         border=3,
@@ -82,13 +84,11 @@ async def generate_qr_handler(message: Message, bot: Bot) -> None:
         await message.reply("Iltimos, bo'sh bo'lmagan matn yoki havola yuboring.")
         return
 
-    # Foydalanuvchiga rasm yuklanayotganini ko'rsatish
     await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_PHOTO)
 
     try:
         qr_bytes = generate_qr_image(user_text)
         
-        # Qisqa ko'rinish berish (agar matn juda uzun bo'lsa)
         preview_text = user_text if len(user_text) <= 100 else user_text[:97] + "..."
         caption = (
             f"✅ <b>QR-kodingiz tayyor!</b>\n\n"
@@ -102,16 +102,44 @@ async def generate_qr_handler(message: Message, bot: Bot) -> None:
         await message.reply("Kechirasiz, QR kod yaratishda xatolik yuz berdi. Qaytadan urinib ko'ring.")
 
 
+async def handle_ping(request: web.Request) -> web.Response:
+    """Render bepul servisi uchun health check endpoint."""
+    return web.Response(text="Bot is running!")
+
+
+async def start_web_server(port: int) -> web.AppRunner:
+    """Render.com talab qiladigan web portni tinglash."""
+    app = web.Application()
+    app.router.add_get("/", handle_ping)
+    app.router.add_get("/health", handle_ping)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"Web server {port}-portda ishga tushdi (Render uchun).")
+    return runner
+
+
 async def main() -> None:
     if not TOKEN:
         logger.error("XATOLIK: .env faylida BOT_TOKEN ko'rsatilmagan!")
-        print("\n[!] DIQQAT: Botni ishga tushirish uchun .env fayliga Telegram bot tokeningizni yozing.")
-        print("Misol uchun: BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ\n")
+        print("\n[!] DIQQAT: Botni ishga tushirish uchun .env fayliga Telegram bot tokeningizni yozing.\n")
         return
+
+    runner = None
+    if PORT:
+        try:
+            runner = await start_web_server(int(PORT))
+        except Exception as e:
+            logger.warning(f"Web serverni ishga tushirib bo'lmadi: {e}")
 
     bot = Bot(token=TOKEN)
     logger.info("Bot ishga tushdi va xabarlarni kutmoqda...")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if runner:
+            await runner.cleanup()
 
 
 if __name__ == "__main__":
