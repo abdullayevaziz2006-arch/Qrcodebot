@@ -10,7 +10,6 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, BufferedInputFile
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 import qrcode
 from qrcode.constants import ERROR_CORRECT_M
 from aiohttp import web
@@ -20,7 +19,6 @@ load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = os.getenv("PORT")
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
 # Logging sozlash
 logging.basicConfig(
@@ -102,73 +100,40 @@ async def generate_qr_handler(message: Message, bot: Bot) -> None:
         await message.reply("Kechirasiz, QR kod yaratishda xatolik yuz berdi. Qaytadan urinib ko'ring.")
 
 
-async def on_startup(bot: Bot) -> None:
-    if RENDER_EXTERNAL_URL:
-        webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
-        logger.info(f"Webhook sozlanmoqda: {webhook_url}")
-        await bot.set_webhook(webhook_url, drop_pending_updates=True)
-
-
-async def on_shutdown(bot: Bot) -> None:
-    logger.info("Bot to'xtatildi, webhook o'chirilmoqda...")
-    await bot.delete_webhook()
-
-
-def main() -> None:
+async def main() -> None:
     if not TOKEN:
         logger.error("XATOLIK: .env faylida BOT_TOKEN ko'rsatilmagan!")
         return
 
     bot = Bot(token=TOKEN)
+    runner = None
 
-    # Agar Render yoki server porti mavjud bo'lsa - Webhook rejimida ishlaydi
     if PORT:
-        port = int(PORT)
         app = web.Application()
         
-        # Health check endpoint
         async def ping_handler(request: web.Request):
             return web.Response(text="QR Code Bot is Active!")
         
         app.router.add_get("/", ping_handler)
         app.router.add_get("/health", ping_handler)
 
-        if RENDER_EXTERNAL_URL:
-            # Webhook rejimi
-            dp.startup.register(on_startup)
-            dp.shutdown.register(on_shutdown)
-            webhook_requests_handler = SimpleRequestHandler(
-                dispatcher=dp,
-                bot=bot
-            )
-            webhook_requests_handler.register(app, path="/webhook")
-            setup_application(app, dp, bot=bot)
-            logger.info(f"Render Webhook rejimi ishga tushmoqda ({port}-port)...")
-            web.run_app(app, host="0.0.0.0", port=port)
-        else:
-            # Agar RENDER_EXTERNAL_URL bo'lmasa, polling bilan birga web portni ochamiz
-            async def run_both():
-                runner = web.AppRunner(app)
-                await runner.setup()
-                site = web.TCPSite(runner, "0.0.0.0", port)
-                await site.start()
-                await bot.delete_webhook(drop_pending_updates=True)
-                logger.info("Polling rejimi boshlanmoqda...")
-                await dp.start_polling(bot)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", int(PORT))
+        await site.start()
+        logger.info(f"Web server {PORT}-portda muvaffaqiyatli ishga tushdi.")
 
-            asyncio.run(run_both())
-    else:
-        # Lokal kompyuterda oddiy Polling rejimi
-        async def run_local():
-            await bot.delete_webhook(drop_pending_updates=True)
-            logger.info("Lokal Polling rejimi boshlanmoqda...")
-            await dp.start_polling(bot)
-
-        asyncio.run(run_local())
+    try:
+        await bot.delete_webhook(drop_pending_updates=False)
+        logger.info("Bot Telegram polling rejimida ishga tushdi va xabarlarni kutmoqda...")
+        await dp.start_polling(bot)
+    finally:
+        if runner:
+            await runner.cleanup()
 
 
 if __name__ == "__main__":
     try:
-        main()
+        asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
         logger.info("Bot to'xtatildi.")
